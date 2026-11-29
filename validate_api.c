@@ -2555,6 +2555,371 @@ TEST_SUITE(io_tests,
  *
  *
  *
+ *  System Information (OpenInfo) tests
+ *
+ *
+ *
+ *********************************************/
+
+
+static int info_blocking_child(int argl, void* args)
+{
+	char c;
+	Read(0, &c, 1);
+	return 0;
+}
+
+static int info_zombie_child(int argl, void* args)
+{
+	return 7;
+}
+
+
+BOOT_TEST(test_openinfo_basic,
+	"Test that OpenInfo returns procinfo records for active system processes and reaches EOF."
+	)
+{
+	Fid_t fid = OpenInfo();
+	ASSERT(fid != NOFILE);
+
+	procinfo info;
+	int found_idle = 0;
+	int found_init = 0;
+	int rc;
+
+	while ((rc = Read(fid, (char*)&info, sizeof(info))) > 0) {
+		ASSERT(rc == (int)sizeof(info));
+		if (info.pid == 0) {
+			found_idle = 1;
+			ASSERT(info.ppid == NOPROC);
+			ASSERT(info.alive != 0);
+		} else if (info.pid == 1) {
+			found_init = 1;
+			ASSERT(info.ppid == NOPROC);
+			ASSERT(info.alive != 0);
+			ASSERT(info.thread_count == 1);
+		}
+	}
+
+	ASSERT(rc == 0);
+	ASSERT(found_idle);
+	ASSERT(found_init);
+
+	/* Further reads after EOF must continue returning 0 */
+	ASSERT(Read(fid, (char*)&info, sizeof(info)) == 0);
+	ASSERT(Close(fid) == 0);
+	return 0;
+}
+
+
+BOOT_TEST(test_openinfo_write_fails,
+	"Test that OpenInfo returns a read-only stream where Write fails."
+	)
+{
+	Fid_t fid = OpenInfo();
+	ASSERT(fid != NOFILE);
+
+	ASSERT(Write(fid, "hello", 5) == -1);
+	ASSERT(Close(fid) == 0);
+	return 0;
+}
+
+
+BOOT_TEST(test_openinfo_exhausted_fids,
+	"Test that OpenInfo returns NOFILE when file descriptors are exhausted."
+	)
+{
+	Fid_t fids[MAX_FILEID];
+	for (int i = 0; i < MAX_FILEID; i++) {
+		fids[i] = OpenInfo();
+		ASSERT(fids[i] != NOFILE);
+	}
+
+	ASSERT(OpenInfo() == NOFILE);
+
+	ASSERT(Close(fids[0]) == 0);
+	fids[0] = OpenInfo();
+	ASSERT(fids[0] != NOFILE);
+
+	for (int i = 0; i < MAX_FILEID; i++) {
+		ASSERT(Close(fids[i]) == 0);
+	}
+	return 0;
+}
+
+
+BOOT_TEST(test_openinfo_children_and_zombies,
+	"Test that OpenInfo reports alive children (with short and truncated long args), "
+	"zombie children, and removes reaped zombies."
+	)
+{
+	pipe_t gate;
+	ASSERT(Pipe(&gate) == 0);
+
+	/* Move gate.read to fd 0 so child processes inherit it on stdin */
+	if (gate.read != 0) {
+		if (gate.write == 0) {
+			Fid_t tmp = OpenNull();
+			ASSERT(tmp != NOFILE);
+			ASSERT(Dup2(0, tmp) == 0);
+			gate.write = tmp;
+		}
+		ASSERT(Dup2(gate.read, 0) == 0);
+		ASSERT(Close(gate.read) == 0);
+		gate.read = 0;
+	}
+
+	const char short_arg[] = "short_arg";
+	char long_arg[200];
+	for (int i = 0; i < (int)sizeof(long_arg); i++) {
+		long_arg[i] = (char)('A' + (i % 26));
+	}
+
+	Pid_t alive_short = Exec(info_blocking_child, sizeof(short_arg), (void*)short_arg);
+	Pid_t alive_long = Exec(info_blocking_child, sizeof(long_arg), long_arg);
+	Pid_t zombie_pid = Exec(info_zombie_child, 0, NULL);
+
+	ASSERT(alive_short != NOPROC);
+	ASSERT(alive_long != NOPROC);
+	ASSERT(zombie_pid != NOPROC);
+
+	/* Close our read end; children still hold fd 0 */
+	ASSERT(Close(gate.read) == 0);
+
+	/* Wait until zombie_pid has transitioned to ZOMBIE */
+	int saw_zombie = 0;
+	for (int attempt = 0; attempt < 200 && !saw_zombie; attempt++) {
+		Fid_t finfo = OpenInfo();
+		ASSERT(finfo != NOFILE);
+		procinfo info;
+		while (Read(finfo, (char*)&info, sizeof(info)) > 0) {
+			if (info.pid == zombie_pid && info.alive == 0) {
+				saw_zombie = 1;
+				break;
+			}
+		}
+		ASSERT(Close(finfo) == 0);
+		if (!saw_zombie) {
+			Mutex mx = MUTEX_INIT;
+			CondVar cv = COND_INIT;
+			Mutex_Lock(&mx);
+			Cond_TimedWait(&mx, &cv, 20);
+			Mutex_Unlock(&mx);
+		}
+	}
+	ASSERT(saw_zombie);
+
+	/* Inspect all three children in a single OpenInfo pass */
+	Fid_t finfo = OpenInfo();
+	ASSERT(finfo != NOFILE);
+
+	int found_short = 0, found_long = 0, found_zombie = 0;
+	procinfo info;
+	while (Read(finfo, (char*)&info, sizeof(info)) > 0) {
+		if (info.pid == alive_short) {
+			found_short = 1;
+			ASSERT(info.ppid == GetPid());
+			ASSERT(info.alive != 0);
+			ASSERT(info.thread_count == 1);
+			ASSERT(info.main_task == info_blocking_child);
+			ASSERT(info.argl == (int)sizeof(short_arg));
+			ASSERT(memcmp(info.args, short_arg, sizeof(short_arg)) == 0);
+		} else if (info.pid == alive_long) {
+			found_long = 1;
+			ASSERT(info.ppid == GetPid());
+			ASSERT(info.alive != 0);
+			ASSERT(info.thread_count == 1);
+			ASSERT(info.main_task == info_blocking_child);
+			ASSERT(info.argl == (int)sizeof(long_arg));
+			ASSERT(memcmp(info.args, long_arg, PROCINFO_MAX_ARGS_SIZE) == 0);
+		} else if (info.pid == zombie_pid) {
+			found_zombie = 1;
+			ASSERT(info.ppid == GetPid());
+			ASSERT(info.alive == 0);
+			ASSERT(info.thread_count == 0);
+		}
+	}
+	ASSERT(Close(finfo) == 0);
+
+	ASSERT(found_short);
+	ASSERT(found_long);
+	ASSERT(found_zombie);
+
+	/* Reap zombie and verify it disappears from OpenInfo */
+	int status = 0;
+	ASSERT(WaitChild(zombie_pid, &status) == zombie_pid);
+	ASSERT(status == 7);
+
+	finfo = OpenInfo();
+	ASSERT(finfo != NOFILE);
+	int still_present = 0;
+	while (Read(finfo, (char*)&info, sizeof(info)) > 0) {
+		if (info.pid == zombie_pid)
+			still_present = 1;
+	}
+	ASSERT(Close(finfo) == 0);
+	ASSERT(!still_present);
+
+	/* Release and reap the alive children (write 1 byte per child since children inherit gate.write) */
+	ASSERT(Write(gate.write, "xx", 2) == 2);
+	ASSERT(Close(gate.write) == 0);
+	ASSERT(WaitChild(alive_short, NULL) == alive_short);
+	ASSERT(WaitChild(alive_long, NULL) == alive_long);
+	return 0;
+}
+
+
+struct info_thread_sync {
+	Mutex mx;
+	CondVar ready_cv;
+	CondVar release_cv;
+	int ready_count;
+	int release;
+};
+
+static int info_worker_thread(int argl, void* args)
+{
+	struct info_thread_sync* sync = (struct info_thread_sync*)args;
+	Mutex_Lock(&sync->mx);
+	sync->ready_count++;
+	Cond_Signal(&sync->ready_cv);
+	while (!sync->release) {
+		Cond_Wait(&sync->mx, &sync->release_cv);
+	}
+	Mutex_Unlock(&sync->mx);
+	return 0;
+}
+
+
+BOOT_TEST(test_openinfo_thread_count,
+	"Test that OpenInfo accurately reflects a process's active thread_count."
+	)
+{
+	const int N = 4;
+	struct info_thread_sync sync = {
+		.mx = MUTEX_INIT,
+		.ready_cv = COND_INIT,
+		.release_cv = COND_INIT,
+		.ready_count = 0,
+		.release = 0
+	};
+
+	Tid_t tids[N];
+	for (int i = 0; i < N; i++) {
+		tids[i] = CreateThread(info_worker_thread, 0, &sync);
+		ASSERT(tids[i] != NOTHREAD);
+	}
+
+	Mutex_Lock(&sync.mx);
+	while (sync.ready_count < N) {
+		Cond_Wait(&sync.mx, &sync.ready_cv);
+	}
+	Mutex_Unlock(&sync.mx);
+
+	/* Verify thread_count == 1 + N */
+	Fid_t finfo = OpenInfo();
+	ASSERT(finfo != NOFILE);
+	procinfo info;
+	int found_self = 0;
+	while (Read(finfo, (char*)&info, sizeof(info)) > 0) {
+		if (info.pid == GetPid()) {
+			found_self = 1;
+			ASSERT(info.alive != 0);
+			ASSERT(info.thread_count == (unsigned long)(1 + N));
+		}
+	}
+	ASSERT(Close(finfo) == 0);
+	ASSERT(found_self);
+
+	/* Release and join worker threads */
+	Mutex_Lock(&sync.mx);
+	sync.release = 1;
+	Cond_Broadcast(&sync.release_cv);
+	Mutex_Unlock(&sync.mx);
+
+	for (int i = 0; i < N; i++) {
+		ASSERT(ThreadJoin(tids[i], NULL) == 0);
+	}
+
+	/* Verify thread_count returned to 1 */
+	finfo = OpenInfo();
+	ASSERT(finfo != NOFILE);
+	found_self = 0;
+	while (Read(finfo, (char*)&info, sizeof(info)) > 0) {
+		if (info.pid == GetPid()) {
+			found_self = 1;
+			ASSERT(info.thread_count == 1);
+		}
+	}
+	ASSERT(Close(finfo) == 0);
+	ASSERT(found_self);
+	return 0;
+}
+
+
+BOOT_TEST(test_openinfo_partial_reads,
+	"Test that OpenInfo supports small/partial reads across procinfo boundaries."
+	)
+{
+	Fid_t fid = OpenInfo();
+	ASSERT(fid != NOFILE);
+
+	char raw[sizeof(procinfo)];
+	size_t filled = 0;
+	size_t total_bytes = 0;
+	int found_idle = 0;
+	int found_init = 0;
+
+	while (1) {
+		char chunk[17];
+		int rc = Read(fid, chunk, sizeof(chunk));
+		ASSERT(rc >= 0);
+		if (rc == 0)
+			break;
+
+		total_bytes += (size_t)rc;
+		for (int i = 0; i < rc; i++) {
+			raw[filled++] = chunk[i];
+			if (filled == sizeof(procinfo)) {
+				procinfo info;
+				memcpy(&info, raw, sizeof(procinfo));
+				if (info.pid == 0 && info.alive != 0 && info.ppid == NOPROC)
+					found_idle = 1;
+				if (info.pid == 1 && info.alive != 0 && info.ppid == NOPROC)
+					found_init = 1;
+				filled = 0;
+			}
+		}
+	}
+
+	ASSERT(filled == 0);
+	ASSERT(total_bytes > 0);
+	ASSERT(total_bytes % sizeof(procinfo) == 0);
+	ASSERT(found_idle);
+	ASSERT(found_init);
+	ASSERT(Close(fid) == 0);
+	return 0;
+}
+
+
+TEST_SUITE(info_tests,
+	"A suite of tests for the OpenInfo system information stream."
+	)
+{
+	&test_openinfo_basic,
+	&test_openinfo_write_fails,
+	&test_openinfo_exhausted_fids,
+	&test_openinfo_children_and_zombies,
+	&test_openinfo_thread_count,
+	&test_openinfo_partial_reads,
+	NULL
+};
+
+
+/*********************************************
+ *
+ *
+ *
  *  Main program
  *
  *
@@ -2573,6 +2938,7 @@ TEST_SUITE(all_tests,
 	&thread_tests,
 	&pipe_tests,
 	&socket_tests,
+	&info_tests,
 	NULL
 };
 
@@ -2602,6 +2968,7 @@ TEST_SUITE(user_tests,
 	)
 {
 	&dummy_user_test,
+	&info_tests,
 	NULL
 };
 
